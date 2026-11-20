@@ -1,0 +1,29 @@
+# simulation results
+output_files/**
+!output_files/*/
+!output_files/*/.gitkeep
+
+# generated inputs (written by atnv_sim at run time)
+input_files/mqsim_trace/*/
+input_files/atnv_trace/*/
+input_files/topologies/gpt3_train*/
+input_files/scalesim_config/gpt3_train*.cfg
+
+# MQSim build artifacts / outputs
+src/mqsim/build/
+src/mqsim/MQSim
+src/mqsim/*_scenario_*.xml
+*.replay.csv
+*.ftl.json
+
+# SCALE-Sim example results and packaging
+src/scalesim/test_runs/
+src/scalesim/build/
+src/scalesim/dist/
+src/scalesim/*.egg-info/
+
+# Python / misc
+__pycache__/
+*.pyc
+*.pdf
+README.md

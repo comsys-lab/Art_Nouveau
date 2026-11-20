@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<!--
+  Samsung SSD 990 PRO (2 TB class) for the Art Nouveau flash-based tiered memory study, derived from
+  ssdconfig_990pro.xml (PCIe Gen4 x4: 4 lanes x 2.0 GB/s, 8 ch x 2 chips x 8 dies x 4 planes, 2400 MT/s,
+  TLC, 16 KB page, tR 40 us, tPROG 400 us, tBERS 4 ms).
+  Changes for the simulator:
+  - Block_No_Per_Plane / Page_No_Per_Block are rewritten by atnv_sim so that the logical capacity of one SSD
+    equals (Tier 2 capacity per chip) / (SSDs per chip) while keeping all dies/planes (bandwidth). Blocks are
+    small (16 pages = 256 KB) so that each plane still has enough blocks for GC at this capacity.
+  - Page_Capacity is rewritten for the SSD page size sensitivity study (2-16 KB, block bytes kept).
+  - Atnv extension parameters (see src/mqsim/src/ssd/Atnv_Ext.h): FTL_Mode, FTL_Lookup_Latency,
+    FTL_Update_Latency, FTL_Core_Count, Mapping_Update_On_Critical_Path, Ideal_FTL_For_Migration, GC_Disabled.
+  - Trim_Invalidates_Pages=false: an invalidation (TRIM after a migration-promotion) updates and persists the
+    mapping (FTL cost) but the flash page becomes invalid only when the LPN is overwritten. With true, MQSim's
+    block bookkeeping interacts badly with GC (GC moves grow every replay) - under investigation.
+  - OUT_OF_ORDER scheduling, GREEDY GC with thresholds 0.10 / 0.07, wear leveling off, deeper NVMe queue.
+-->
+<Execution_Parameter_Set>
+	<Host_Parameter_Set>
+		<PCIe_Lane_Bandwidth>2.00000</PCIe_Lane_Bandwidth>
+		<PCIe_Lane_Count>4</PCIe_Lane_Count>
+		<SATA_Processing_Delay>400000</SATA_Processing_Delay>
+		<Enable_ResponseTime_Logging>false</Enable_ResponseTime_Logging>
+		<ResponseTime_Logging_Period_Length>1000000</ResponseTime_Logging_Period_Length>
+	</Host_Parameter_Set>
+	<Device_Parameter_Set>
+		<Seed>321</Seed>
+		<Enabled_Preconditioning>true</Enabled_Preconditioning>
+		<Memory_Type>FLASH</Memory_Type>
+		<HostInterface_Type>NVME</HostInterface_Type>
+		<IO_Queue_Depth>1024</IO_Queue_Depth>
+		<Queue_Fetch_Size>512</Queue_Fetch_Size>
+		<Caching_Mechanism>ADVANCED</Caching_Mechanism>
+		<Data_Cache_Sharing_Mode>SHARED</Data_Cache_Sharing_Mode>
+		<Data_Cache_Capacity>536870912</Data_Cache_Capacity>
+		<Data_Cache_DRAM_Row_Size>8192</Data_Cache_DRAM_Row_Size>
+		<Data_Cache_DRAM_Data_Rate>1866</Data_Cache_DRAM_Data_Rate>
+		<Data_Cache_DRAM_Data_Busrt_Size>64</Data_Cache_DRAM_Data_Busrt_Size>
+		<Data_Cache_DRAM_tRCD>12</Data_Cache_DRAM_tRCD>
+		<Data_Cache_DRAM_tCL>12</Data_Cache_DRAM_tCL>
+		<Data_Cache_DRAM_tRP>12</Data_Cache_DRAM_tRP>
+		<Address_Mapping>PAGE_LEVEL</Address_Mapping>
+		<Ideal_Mapping_Table>false</Ideal_Mapping_Table>
+		<CMT_Capacity>67108864</CMT_Capacity>
+		<CMT_Sharing_Mode>SHARED</CMT_Sharing_Mode>
+		<FTL_Mode>CONVENTIONAL</FTL_Mode>
+		<FTL_Lookup_Latency>300</FTL_Lookup_Latency>
+		<FTL_Update_Latency>1000</FTL_Update_Latency>
+		<FTL_Core_Count>4</FTL_Core_Count>
+		<Mapping_Update_On_Critical_Path>true</Mapping_Update_On_Critical_Path>
+		<Ideal_FTL_For_Migration>false</Ideal_FTL_For_Migration>
+		<Trim_Invalidates_Pages>false</Trim_Invalidates_Pages>
+		<GC_Disabled>false</GC_Disabled>
+		<Plane_Allocation_Scheme>CWDP</Plane_Allocation_Scheme>
+		<Transaction_Scheduling_Policy>OUT_OF_ORDER</Transaction_Scheduling_Policy>
+		<Overprovisioning_Ratio>0.1</Overprovisioning_Ratio>
+		<GC_Exec_Threshold>0.10000</GC_Exec_Threshold>
+		<GC_Block_Selection_Policy>GREEDY</GC_Block_Selection_Policy>
+		<Use_Copyback_for_GC>false</Use_Copyback_for_GC>
+		<Preemptible_GC_Enabled>false</Preemptible_GC_Enabled>
+		<GC_Hard_Threshold>0.070000</GC_Hard_Threshold>
+		<Dynamic_Wearleveling_Enabled>false</Dynamic_Wearleveling_Enabled>
+		<Static_Wearleveling_Enabled>false</Static_Wearleveling_Enabled>
+		<Static_Wearleveling_Threshold>100</Static_Wearleveling_Threshold>
+		<Preferred_suspend_erase_time_for_read>700000</Preferred_suspend_erase_time_for_read>
+		<Preferred_suspend_erase_time_for_write>700000</Preferred_suspend_erase_time_for_write>
+		<Preferred_suspend_write_time_for_read>100000</Preferred_suspend_write_time_for_read>
+		<Flash_Channel_Count>8</Flash_Channel_Count>
+		<Flash_Channel_Width>1</Flash_Channel_Width>
+		<Channel_Transfer_Rate>2400</Channel_Transfer_Rate>
+		<Chip_No_Per_Channel>2</Chip_No_Per_Channel>
+		<Flash_Comm_Protocol>NVDDR2</Flash_Comm_Protocol>
+		<Flash_Parameter_Set>
+			<Flash_Technology>TLC</Flash_Technology>
+			<CMD_Suspension_Support>ERASE</CMD_Suspension_Support>
+			<Page_Read_Latency_LSB>40000</Page_Read_Latency_LSB>
+			<Page_Read_Latency_CSB>40000</Page_Read_Latency_CSB>
+			<Page_Read_Latency_MSB>40000</Page_Read_Latency_MSB>
+			<Page_Program_Latency_LSB>400000</Page_Program_Latency_LSB>
+			<Page_Program_Latency_CSB>400000</Page_Program_Latency_CSB>
+			<Page_Program_Latency_MSB>400000</Page_Program_Latency_MSB>
+			<Block_Erase_Latency>4000000</Block_Erase_Latency>
+			<Block_PE_Cycles_Limit>3000</Block_PE_Cycles_Limit>
+			<Suspend_Erase_Time>1000</Suspend_Erase_Time>
+			<Suspend_Program_Time>500</Suspend_Program_Time>
+			<Die_No_Per_Chip>8</Die_No_Per_Chip>
+			<Plane_No_Per_Die>4</Plane_No_Per_Die>
+			<Block_No_Per_Plane>60</Block_No_Per_Plane>
+			<Page_No_Per_Block>16</Page_No_Per_Block>
+			<Page_Capacity>16384</Page_Capacity>
+			<Page_Metadat_Capacity>128</Page_Metadat_Capacity>
+		</Flash_Parameter_Set>
+	</Device_Parameter_Set>
+</Execution_Parameter_Set>

@@ -1,0 +1,26 @@
+# GPT-3 175B training, Tier 1 = 12.5% of the off-chip memory capacity (default of the paper)
+name: gpt3_train
+system: system/tpuv4_like.yaml
+model: models/gpt3_175b.yaml
+workload: workloads/gpt3_train.yaml
+tier1_ratio: 0.125
+archs: [hbm_only, baseline, baseline_neummu, art_nouveau, ideal]
+
+simulation:
+  layers_simulated: 8                # identical layers: simulate 8 of 96 (forward + backward) and scale
+
+scalesim: {backend: auto, max_operand_elements: 2000000}
+
+placement:
+  policy: belady                     # oracle + proactive migration for all architectures
+  access_mode: direct                # Tier 1 miss: promote if worth it (Belady), otherwise direct Tier 2 access
+  lookahead_ops: 4
+
+mqsim:
+  modes: [full, ideal_tiers, ideal, nogc]
+  max_occupancy: 0.85
+  parallel: 8
+  timeout_s: null
+  steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}
+
+cost: {hbm_per_gb: 13.4, ssd_per_gb: 0.1}

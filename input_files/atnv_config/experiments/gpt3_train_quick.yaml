@@ -1,0 +1,16 @@
+# Quick smoke test: 2 layers, few replays
+name: gpt3_train_quick
+system: system/tpuv4_like.yaml
+model: models/gpt3_175b.yaml
+workload: workloads/gpt3_train.yaml
+tier1_ratio: 0.125
+archs: [hbm_only, baseline, baseline_neummu, art_nouveau, ideal]
+simulation: {layers_simulated: 2}
+scalesim: {backend: analytical}
+placement: {policy: belady, access_mode: direct, lookahead_ops: 4}
+mqsim:
+  modes: [full, ideal_tiers, ideal, nogc]
+  max_occupancy: 0.85
+  parallel: 8
+  steady_state: {window: 3, tolerance: 0.05, report_runs: 2, max_replays: 6}
+cost: {hbm_per_gb: 13.4, ssd_per_gb: 0.1}

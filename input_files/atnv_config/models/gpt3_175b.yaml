@@ -1,0 +1,8 @@
+name: gpt3-175b
+num_layers: 96
+hidden: 12288
+num_heads: 96
+head_dim: 128
+ffn_hidden: 49152
+vocab: 50257        # embedding / LM head not modeled
+moe: null

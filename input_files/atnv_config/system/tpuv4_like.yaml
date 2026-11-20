@@ -1,0 +1,30 @@
+# TPU v4-like DNN accelerator (Table 1 of the Art Nouveau paper)
+accelerator:
+  clock_mhz: 1050
+  dtype: bf16
+  dataflow: ws
+  chips: 1
+  cores_per_chip: 2
+  arrays_per_core: 4
+  array_dim: [128, 128]
+  scalesim_pod_grid: [1, 8]          # 2 cores x 4 arrays of 128x128 = 8 SCALE-Sim pods
+  local_buffer_mb_per_core: 16
+  global_buffer_mb: 128
+  # SRAM per pod = 16 MB / 4 + 128 MB / 8 = 20 MB -> ifmap / filter / ofmap = 8 / 8 / 4 MB
+  sram_per_pod_split: {ifmap: 0.4, filter: 0.4, ofmap: 0.2}
+
+memory:
+  offchip_capacity_gb: 32            # Tier 1 + Tier 2 per chip (same as the 32 GB HBM-only baseline)
+  os_page_kb: 4                      # sensitivity: 4 / 64 / 2048
+  tier1: {type: HBM2, bandwidth_gbps: 1200}
+  tier2:
+    ssd_per_chip: 4
+    mqsim_config: ssdconfig_990pro_atnv.xml
+    ssd_page_kb: 16                  # LPN / FTL mapping unit; sensitivity: 2 / 4 / 8 / 16
+    placement_chunk_kb: 2048         # Tier 1 <-> Tier 2 migration unit (tensor chunk)
+    stripe_kb: 128                   # striping over the SSDs of a chip
+    max_request_kb: 16               # one Tier 2 request per SSD page
+
+translation:                         # Section 3.5 average latencies per OS page (cycles)
+  iommu:  {tlb_entries: 2048, ptws: 16,  tier1_cycles: 25, tier2_cycles: 201}
+  neummu: {tlb_entries: 2048, ptws: 128, tier1_cycles: 25, tier2_cycles: 29}

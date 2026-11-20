@@ -1,0 +1,10 @@
+# GPT-3 175B training (Table 2): 2,048 chips = TP 4 x DP 512, sequence 2,048, global batch 2,048
+mode: training
+seq_len: 2048
+global_batch: 2048
+parallelism: {tp: 4, dp: 512, pp: 1}
+micro_batch_seqs: 1                  # 4 sequences per chip = 4 micro-batches (gradient accumulation)
+grad_accumulation: 4                 # iteration time = 4 x micro-batch window
+weight_sharding: zero3               # weights / gradients / optimizer states sharded over DP
+store_attention_scores: false        # fused attention (score stays on chip)
+gemm_split: auto                     # auto | megatron | pathways (auto: the one with longer compute time)
