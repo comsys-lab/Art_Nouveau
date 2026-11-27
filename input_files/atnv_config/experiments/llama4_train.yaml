@@ -1,0 +1,28 @@
+# Llama 4 400B training, Tier 1 = 12.5% of the off-chip memory capacity (default of the paper)
+name: llama4_train
+system: system/tpuv4_like.yaml
+model: models/llama4_400b.yaml
+workload: workloads/llama4_train.yaml
+tier1_ratio: 0.125
+archs: [hbm_only, dp, baseline, dpts, art_nouveau, ideal]
+
+simulation:
+  layers_simulated: 4                # the identical layers are simulated as a scaled-down stack and extrapolated
+
+scalesim: {backend: auto, max_operand_elements: 2000000}
+
+placement:
+  policy: belady                     # belady (oracle + proactive migration, all architectures) | lru (Fig. 6)
+  access_mode: promote               # Tier 1 miss: promote (direct Tier 2 access only if Tier 1 cannot hold the operands) | direct: promote only if worth it (Belady)
+  prefetch_buffer_ratio: 0.125       # share of Tier 1 reserved for data promoted ahead of its use (proactive migration)
+  lookahead_ops: null                # optional limit on how many operators ahead a migration may be issued
+
+mqsim:
+  modes: [full, ideal_tiers, ideal, nogc]
+  breakdown_archs: [baseline]        # architectures that also run ideal_tiers / ideal / nogc (Fig. 4 breakdown)
+  max_occupancy: 0.85
+  parallel: 8
+  timeout_s: null
+  steady_state: {window: 5, tolerance: 0.05, report_runs: 5, max_replays: 15}
+
+cost: {hbm_per_gb: 13.4, ssd_per_gb: 0.1}

@@ -7,24 +7,32 @@ accelerator:
   cores_per_chip: 2
   arrays_per_core: 4
   array_dim: [128, 128]
-  scalesim_pod_grid: [1, 8]          # 2 cores x 4 arrays of 128x128 = 8 SCALE-Sim pods
+  # SCALE-Sim simulates one core (pod grid 1 x 4 arrays); the two cores work in parallel on their share of the batch
   local_buffer_mb_per_core: 16
   global_buffer_mb: 128
   # SRAM per pod = 16 MB / 4 + 128 MB / 8 = 20 MB -> ifmap / filter / ofmap = 8 / 8 / 4 MB
   sram_per_pod_split: {ifmap: 0.4, filter: 0.4, ofmap: 0.2}
 
 memory:
-  offchip_capacity_gb: 32            # Tier 1 + Tier 2 per chip (same as the 32 GB HBM-only baseline)
+  offchip_capacity_gb: 32            # Tier 1 = tier1_ratio x 32 GB; Tier 2 = the rest (enlarged if the footprint needs it)
   os_page_kb: 4                      # sensitivity: 4 / 64 / 2048
   tier1: {type: HBM2, bandwidth_gbps: 1200}
   tier2:
     ssd_per_chip: 4
     mqsim_config: ssdconfig_990pro_atnv.xml
     ssd_page_kb: 16                  # LPN / FTL mapping unit; sensitivity: 2 / 4 / 8 / 16
+    real_pages_per_block: 256        # block of the modeled SSD (ssdconfig_990pro.xml); the simulated SSD uses smaller blocks
     placement_chunk_kb: 2048         # Tier 1 <-> Tier 2 migration unit (tensor chunk)
     stripe_kb: 128                   # striping over the SSDs of a chip
     max_request_kb: 16               # one Tier 2 request per SSD page
 
 translation:                         # Section 3.5 average latencies per OS page (cycles)
-  iommu:  {tlb_entries: 2048, ptws: 16,  tier1_cycles: 25, tier2_cycles: 201}
-  neummu: {tlb_entries: 2048, ptws: 128, tier1_cycles: 25, tier2_cycles: 29}
+  # PTWs: 8 in the baseline IOMMU (configuration evaluated by NeuMMU), 128 in the dedicated IOMMU (NeuMMU)
+  # migration_lookahead_ops: how many operators ahead the translation unit lets inter-tier migration be issued
+  # (modeling assumption, not a value of the paper). 0: on demand, when the operator that needs the data starts
+  # (conventional IOMMU and translation: the translation burst of proactive migration is not absorbed);
+  # 1: one operator ahead (IOMMU with the cheaper unified translation); null: as far as the prefetch buffer
+  # allows (dedicated IOMMU: 128 PTWs and pending request merging).
+  iommu_conventional: {tlb_entries: 2048, ptws: 8,   tier1_cycles: 25, tier2_cycles: 201, migration_lookahead_ops: 0}      # DP
+  iommu:              {tlb_entries: 2048, ptws: 8,   tier1_cycles: 25, tier2_cycles: 29,  migration_lookahead_ops: 1}      # Section 2 (unified translation)
+  neummu:             {tlb_entries: 2048, ptws: 128, tier1_cycles: 25, tier2_cycles: 29,  migration_lookahead_ops: null}   # DPTS, Art Nouveau, ideal

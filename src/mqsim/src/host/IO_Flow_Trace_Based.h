@@ -4,6 +4,8 @@
 #include <string>
 #include <iostream>
 #include <fstream>
+#include <unordered_map>
+#include <list>
 #include "IO_Flow_Base.h"
 #include "../ssd/Atnv_Ext.h"
 #include "ASCII_Trace_Definition.h"
@@ -38,6 +40,30 @@ private:
 	bool is_management_line();
 	bool waiting_replay_barrier = false;//Atnv: the next replay starts after all requests of the current replay complete
 	void start_next_replay();
+	//Atnv operator-synchronized (closed-loop) replay
+	enum class Op_State { ISSUING, WAIT_DATA, WAIT_COMPUTE };
+	bool op_mode = false;
+	Op_State op_state = Op_State::ISSUING;
+	long long cur_op = -1;
+	sim_time_type op_start = 0, op_fetch = 0, op_compute = 0, op_stall = 0;
+	bool pending_marker = false, pending_eof = false;
+	long long pending_op = 0;
+	sim_time_type pending_fetch = 0, pending_compute = 0;
+	std::unordered_map<long long, uint64_t> outstanding_by_need;
+	//A read of an LBA that has an outstanding write (e.g., a block that is demoted and promoted again right away)
+	//is submitted after that write completes, so that the device never sees the read overtake the write
+	std::unordered_map<LHA_type, unsigned int> outstanding_write_lba;
+	std::unordered_map<LHA_type, std::list<Host_IO_Request *>> reads_waiting_for_write;
+	bool read_next_line();
+	bool is_op_line();
+	void op_mode_step();
+	void begin_op(long long op, sim_time_type fetch, sim_time_type compute);
+	void all_lines_issued();
+	void schedule_compute();
+	void end_replay_op_mode();
+	void update_debug_state();
+	static IO_Flow_Trace_Based *op_mode_instance;
+	static void trim_done(uint64_t token);
 	void handle_management_line();
 	unsigned int total_requests_in_file;
 	std::vector<std::string> current_trace_line;

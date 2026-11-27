@@ -1,8 +1,10 @@
+# GPT-3 175B (Brown et al.): 96 layers, d_model 12288, 96 heads of 128, FFN 4 x d_model
 name: gpt3-175b
 num_layers: 96
 hidden: 12288
 num_heads: 96
 head_dim: 128
+kv_heads: null      # null = one K/V projection per head (multi-head attention)
 ffn_hidden: 49152
-vocab: 50257        # embedding / LM head not modeled
+ffn_type: mlp       # mlp (FF1, FF2) | swiglu (gate, up, down)
 moe: null

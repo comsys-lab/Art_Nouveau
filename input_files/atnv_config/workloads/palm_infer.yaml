@@ -1,0 +1,12 @@
+# PaLM 540B inference (Table 3): 64 chips = TP 16 x PP 4, input 1,024 / output 512 tokens, batch 16
+mode: inference
+input_len: 1024
+output_len: 512                      # 0: non-autoregressive (single forward pass, no KV cache)
+batch: 16
+parallelism: {dp: 1, tp: 16, pp: 4, ep: 1}   # data / tensor / pipeline / expert
+gemm_split: pathways                 # pathways (all heads per chip, head_dim / TP) | megatron (heads / TP per chip)
+batching: per_sequence               # per_sequence: one GEMM (GEMV in a decode step) per sequence | batched: the sequences of a core form one GEMM
+kv_layout: contiguous           # KV block granularity. contiguous: one block per sequence and head, sized for the whole context (in-place updated, never full before the request ends) | paged: blocks of consecutive tokens, full blocks are immutable
+prefill_chunk_tokens: null           # chunked prefill; null = the whole input in one pass
+attention_segment_mb: 16             # KV cache bytes (keys or values) scanned by one attention operator
+output_write: hidden                 # hidden: write-back of accelerator results costs no time | modeled

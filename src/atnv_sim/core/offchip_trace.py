@@ -21,6 +21,20 @@ class BlockInfo:
     hot: bool
     nbytes: int          # bytes of the tensor that fall into this block
     layer: int
+    base: str = ""       # structural tensor name (without the layer)
+    track: tuple = None  # Algorithm 1 index of the data in this block: ("sdp" | "ffn", index) or None
+    unit: int = 0        # index of the head / group range the block belongs to (0 for whole tensors)
+
+
+def _block_track(t, i, block_bytes):
+    """Algorithm 1 index of block i of tensor t. A block shared by several head ranges is last used by the lowest
+    head (the backward pass visits the heads in reverse order)."""
+    if not t.track:
+        return None, 0
+    if t.track[0] == "sdp_range":
+        unit = min(len(t.track[2]) - 1, (i * block_bytes) // t.track[1])
+        return ("sdp", t.track[2][unit]), unit
+    return (t.track[0], t.track[1]), 0
 
 
 class AddressSpace:
@@ -38,7 +52,8 @@ class AddressSpace:
             self.tensor_first_block[t.name] = len(self.blocks)
             for i in range(nblk):
                 nb = min(block_bytes, t.size - i * block_bytes)
-                self.blocks.append(BlockInfo(t.name, t.kind, t.hot, nb, t.layer))
+                track, unit = _block_track(t, i, block_bytes)
+                self.blocks.append(BlockInfo(t.name, t.kind, t.hot, nb, t.layer, t.base or t.name, track, unit))
             va += nblk * block_bytes
 
     def block_va(self, b):
@@ -67,16 +82,9 @@ class AddressSpace:
         out = {}
         if operand.part is None:
             self._range_blocks(t, 0, t.size, operand.bytes, out)
-        elif operand.part[0] == "kv_prefix":
-            tokens = min(operand.part[1], t.region_tokens)
-            per_region = operand.bytes / t.num_regions
-            for r in range(t.num_regions):
-                self._range_blocks(t, r * t.region_bytes, tokens * t.token_bytes, per_region, out)
-        elif operand.part[0] == "kv_token":
-            tok = min(operand.part[1], t.region_tokens - 1)
-            per_region = operand.bytes / t.num_regions
-            for r in range(t.num_regions):
-                self._range_blocks(t, r * t.region_bytes + tok * t.token_bytes, t.token_bytes, per_region, out)
+        elif operand.part[0] == "range":
+            start = min(operand.part[1], max(t.size - 1, 0))
+            self._range_blocks(t, start, min(operand.part[2], t.size - start), operand.bytes, out)
         else:
             raise ValueError(operand.part)
         return out
@@ -88,18 +96,28 @@ class Access:
     rw: str
     nbytes: float
     full_write: bool
+    output: bool = False   # result of the accelerator written to off-chip memory
 
 
 def build_block_accesses(window, aspace):
-    """Return a list (one entry per op) of block-level accesses."""
+    """Return a list (one entry per op) of block-level accesses.
+
+    A write of a whole tensor overwrites its blocks. A write of a range (one head) starts a new generation of the
+    data of a block if the block was last written in another generation (`epoch`); the old content is then dead."""
     per_op = []
+    generation = {}
     for op in window.ops:
         acc = []
         for o in op.operands:
             for b, nbytes in aspace.operand_blocks(o).items():
-                blk = aspace.blocks[b]
-                full = o.full_write or ((o.rw == "w") and (o.part is None))  # the whole block is (over)written
-                acc.append(Access(b, o.rw, nbytes, full))
+                full = False
+                if o.rw == "w":
+                    if o.part is None:
+                        full = True
+                    elif o.epoch is not None:
+                        full = generation.get(b) != o.epoch
+                        generation[b] = o.epoch
+                acc.append(Access(b, o.rw, nbytes, full, o.output))
         per_op.append(acc)
     return per_op
 
@@ -109,11 +127,11 @@ def write_offchip_trace(exp, window, timeline, tag):
     d = exp.input_dir("atnv_trace")
     path = os.path.join(d, f"{tag}_offchip.csv")
     with open(path, "w") as f:
-        f.write("op_index,op,layer,start_ns,end_ns,compute_ns,tensor,kind,rw,bytes,part\n")
+        f.write("op_index,op,layer,hbm_only_start_ns,hbm_only_end_ns,compute_ns,tensor,kind,rw,bytes,range\n")
         for i, op in enumerate(window.ops):
             s, e = timeline[i]
             for o in op.operands:
                 t = window.tensors[o.tensor]
-                part = "" if o.part is None else f"{o.part[0]}:{o.part[1]}"
+                part = "" if o.part is None else f"{o.part[1]}+{o.part[2]}"
                 f.write(f"{i},{op.name},{op.layer},{s:.0f},{e:.0f},{op.t_compute*1e9:.0f},{o.tensor},{t.kind},{o.rw},{o.bytes},{part}\n")
     return path

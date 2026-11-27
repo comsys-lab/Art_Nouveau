@@ -20,8 +20,16 @@
  *
  * Extended trace format (space separated):
  *   arrival_time device start_LBA size_in_sectors type [flags]
- *   type : 0 = WRITE, 1 = READ, 2 = TRIM (deallocate / invalidate), 3 = RESERVE (unused by Art Nouveau)
+ *   arrival_time device start_LBA size_in_sectors type [flags [need_op]]
+ *   type : 0 = WRITE, 1 = READ, 2 = TRIM (deallocate / invalidate), 3 = RESERVE (unused by Art Nouveau),
+ *          4 = OPERATOR marker (start_LBA = operator index, size = fetch time in ns, flags = compute time in ns)
+ *   Operator-synchronized (closed-loop) replay: if the trace starts with an operator marker, the lines that
+ *   follow a marker are issued when that operator starts (arrival_time = offset from the operator start).
+ *   Operator k ends at  max(start_k + fetch_k, completion of all requests whose need_op is k) + compute_k  and
+ *   operator k+1 starts right after. The execution time of the window is then measured by MQSim itself.
  *   flags: bit0 READ: unified translation (PPN known, FTL lookup bypassed); TRIM: deferred (no persist)
+ *   A TRIM with a need_op (invalidation of the Tier 2 copy by a migration-promotion) is part of the migration:
+ *   with Mapping_Update_On_Critical_Path the operator waits until the invalidation is persisted.
  *          bit2 request caused by inter-tier data migration (promotion / demotion)
  */
 
@@ -61,6 +69,9 @@ namespace SSD_Components
 		uint64_t Sum_read_delay = 0, Sum_write_delay = 0;               //Arrival -> completion
 		sim_time_type First_read_arrival = INVALID_TIME, Last_read_completion = 0;
 		sim_time_type First_write_arrival = INVALID_TIME, Last_write_completion = 0;
+		//Operator-synchronized replay (trace with operator markers)
+		sim_time_type Window_start = INVALID_TIME, Window_end = 0;
+		std::vector<sim_time_type> Op_start, Op_stall, Op_end;
 	};
 
 	struct Atnv_Deferred_Write
@@ -111,7 +122,10 @@ namespace SSD_Components
 
 		//----- management commands -----
 		static void Handle_reserve(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count);
-		static void Handle_trim(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count, bool deferred);
+		//Returns the number of translation page updates the caller has to wait for (blocking invalidation with
+		//Mapping_Update_On_Critical_Path: Trim_done_handler(token) is called once for each of them)
+		static unsigned int Handle_trim(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count, bool deferred, bool blocking = false, uint64_t token = 0);
+		static void (*Trim_done_handler)(uint64_t token);
 		static bool Is_reserved(stream_id_type stream_id, LPA_type lpa);
 
 		//----- statistics -----
@@ -127,6 +141,9 @@ namespace SSD_Components
 		static uint64_t STAT_deferred_writes, STAT_tracked_gc_relocations;
 		static uint64_t STAT_sum_ftl_wait_ns, STAT_ftl_jobs;
 		static uint64_t STAT_migration_mapping_updates, STAT_onchip_mapping_updates;
+		//Diagnostics of the operator-synchronized replay (state of the host when the simulation ends)
+		static long long DBG_replay, DBG_cur_op, DBG_state, DBG_outstanding, DBG_host_waiting, DBG_inflight;
+		static std::string DBG_text;
 	private:
 		struct TP_State
 		{
@@ -135,6 +152,7 @@ namespace SSD_Components
 			uint64_t Issued_gen = 0;
 			uint64_t Completed_gen = 0;
 			std::list<Atnv_Deferred_Write> Waiters;
+			std::list<std::pair<uint64_t, uint64_t>> Trim_waiters;//(needed TP generation, token)
 		};
 		static Address_Mapping_Unit_Page_Level* amu;
 		static unsigned int sectors_per_page;

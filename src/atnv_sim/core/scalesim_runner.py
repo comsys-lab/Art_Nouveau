@@ -9,7 +9,8 @@ matrices of tens of GB). Two backends are therefore provided:
   * 'analytical': closed-form equivalent of the SCALE-Sim ws model (validated against SCALE-Sim, see
                   `python -m atnv_sim.run validate-scalesim`)
   * 'auto'      : 'scalesim' if the operand matrices are small enough, otherwise 'analytical'
-Compute cycles always use the SCALE-Sim equation above.
+Compute cycles always use the SCALE-Sim equation above. The pod grid is 1 x (arrays per core): one core is
+simulated and the cores of a chip work in parallel on their own share of the batch.
 """
 import contextlib
 import io
@@ -24,16 +25,18 @@ RD_BUF_ACTIVE_FRAC = 0.5  # Scale_out_sim: memory_system.set_params(rd_buf_activ
 
 
 def pod_config(exp):
-    """SCALE-Sim pods = all systolic arrays of a chip. SRAM per pod = local buffer share + global buffer share."""
+    """SCALE-Sim pods = the systolic arrays of one core (the cores of a chip run in parallel on their own share of
+    the batch). SRAM per pod = local buffer share + global buffer share."""
     acc = exp.accel
     R, C = acc["array_dim"]
-    grid_rows, grid_cols = acc["scalesim_pod_grid"]
+    cores = int(acc.get("cores_per_chip", 1))
+    grid_rows, grid_cols = 1, int(acc["arrays_per_core"])
     pods = grid_rows * grid_cols
     sram_pod = (acc["local_buffer_mb_per_core"] * MB / acc["arrays_per_core"]
-                + acc["global_buffer_mb"] * MB / pods)
+                + acc["global_buffer_mb"] * MB / (cores * pods))
     split = acc["sram_per_pod_split"]
     return {
-        "R": R, "C": C, "grid_rows": grid_rows, "grid_cols": grid_cols, "pods": pods,
+        "R": R, "C": C, "grid_rows": grid_rows, "grid_cols": grid_cols, "pods": pods, "cores": cores,
         "ifmap_sram": int(sram_pod * split["ifmap"]),
         "filter_sram": int(sram_pod * split["filter"]),
         "ofmap_sram": int(sram_pod * split["ofmap"]),
@@ -157,62 +160,56 @@ class ScaleSimRunner:
 
     # ------------------------------------------------------------------
     def annotate_window(self, window):
-        """Fill compute cycles and off-chip operands of every op of the window (steps 1-2)."""
+        """Fill compute cycles and off-chip operands of every op of the window (steps 1-2).
+
+        Every GEMM runs on all cores of the chip in parallel (each core on its own sequences): the compute time is
+        that of one core, the off-chip traffic is the sum over the cores."""
         b = self.exp.dtype_bytes()
-        pc = self.pc
-        T = window.tensors
+        cores = window.cores
         for op in window.ops:
-            ops = []
-            for wname in op.gathers:  # ZeRO-3 all-gather of the weight shard (full overwrite of the buffer)
-                ops.append(_operand(wname, "w", T[wname].size, full_write=True))
-            if op.kind == "gemm":
-                r = self.gemm(op.M, op.K, op.N, b, b, b)
-                op.compute_cycles = r["cycles"] * op.count
-                ops.append(_operand(op.roles["ifmap"], "r", r["ifmap"] * op.count))
-                ops.append(_operand(op.roles["filter"], "r", r["filter"] * op.count))
-                ops.append(_operand(op.roles["ofmap"], "w", r["ofmap"] * op.count, full_write=True))
-            else:
-                S, hd = op.M, op.K
-                if op.kind == "attn_fwd":   # QK^T, PV per head (fused: score stays on chip)
-                    shapes = [(S, hd, S), (S, S, hd)]
-                else:                       # recompute QK^T, dV, dP, dQ, dK per head
-                    shapes = [(S, hd, S), (S, S, hd), (S, hd, S), (S, S, hd), (S, S, hd)]
-                op.compute_cycles = sum(self.gemm(m, k, n, b, b, b)["cycles"] for (m, k, n) in shapes) * op.count
-                q_bytes = S * hd * b
-                q_tile = pc["pods"] * pc["ifmap_sram"] * RD_BUF_ACTIVE_FRAC
-                kv_refetch = max(1, math.ceil(q_bytes / q_tile))
-                qkv_bytes = op.count * S * hd * b * (1 + 2 * kv_refetch)
-                ops.append(_operand(op.roles["qkv"], "r", qkv_bytes))
-                if op.kind == "attn_fwd":
-                    ops.append(_operand(op.roles["out"], "w", op.count * q_bytes, full_write=True))
+            acc = {}       # (tensor, part, rw) -> Operand, in the order of first use
+
+            def put(tensor, part, rw, nbytes, full=False, epoch=None, output=False):
+                key = (tensor, part, rw)
+                if key in acc:
+                    acc[key].bytes += int(nbytes)
                 else:
-                    ops.append(_operand(op.roles["O"], "r", op.count * q_bytes))
-                    ops.append(_operand(op.roles["g_O"], "r", op.count * q_bytes))
-                    ops.append(_operand(op.roles["g_qkv"], "w", op.count * 3 * q_bytes, full_write=True))
-            op.operands = ops
+                    acc[key] = _operand(tensor, rw, nbytes, part, full, epoch, output)
+
+            for o in op.pre:
+                put(o.tensor, o.part, o.rw, o.bytes, o.full_write, o.epoch)
+            cycles = 0.0
+            for g in op.gemms:
+                r = self.gemm(g.M, g.K, g.N, b, b, b)
+                cycles += r["cycles"] * g.count
+                if g.ifmap:
+                    put(g.ifmap[0], g.ifmap[1], "r", r["ifmap"] * g.count * cores)
+                if g.filter:
+                    put(g.filter[0], g.filter[1], "r", r["filter"] * g.count * cores)
+                if g.ofmap:
+                    put(g.ofmap[0], g.ofmap[1], "w", r["ofmap"] * g.count * cores, full=(g.ofmap[1] is None),
+                        epoch=g.ofmap[2], output=True)
+            for o in op.post:
+                put(o.tensor, o.part, o.rw, o.bytes, o.full_write, o.epoch)
+            op.compute_cycles = cycles
+            op.operands = list(acc.values())
         return window
 
     def write_topology(self, window, tag):
-        """Write the SCALE-Sim inputs (GEMMs of layer 0, forward and backward) and the accelerator cfg."""
+        """Write the SCALE-Sim inputs (GEMMs of the first layer period, one file per phase: forward / backward of a
+        training iteration, prefill / decode steps of an inference request; one core) and the accelerator cfg."""
         topo_dir = os.path.join(INPUT_DIR, "topologies", self.exp.name)
         os.makedirs(topo_dir, exist_ok=True)
         paths = []
-        for phase in ("fwd", "bwd"):
+        for phase in dict.fromkeys(op.phase for op in window.ops):
             path = os.path.join(topo_dir, f"{tag}_{window.split}_{phase}.csv")
             with open(path, "w") as f:
                 f.write("Layer, M, N, K,\n")
                 for op in window.ops:
-                    if op.layer != 0 or op.phase != phase:
+                    if op.layer >= window.layer_period or op.phase != phase:
                         continue
-                    if op.kind == "gemm":
-                        for i in range(min(op.count, 1)):
-                            f.write(f"{op.name}(x{op.count}), {op.M}, {op.N}, {op.K},\n")
-                    else:
-                        S, hd = op.M, op.K
-                        shapes = [("qk", S, hd, S), ("pv", S, S, hd)] if op.kind == "attn_fwd" else \
-                            [("qk", S, hd, S), ("dv", S, S, hd), ("dp", S, hd, S), ("dq", S, S, hd), ("dk", S, S, hd)]
-                        for (nm, m, k, n) in shapes:
-                            f.write(f"{op.name}.{nm}(x{op.count}), {m}, {n}, {k},\n")
+                    for g in op.gemms:
+                        f.write(f"{op.name}.{g.name}(x{g.count}), {g.M}, {g.N}, {g.K},\n")
             paths.append(path)
         cfg = os.path.join(INPUT_DIR, "scalesim_config", f"{self.exp.name}.cfg")
         write_scalesim_cfg(cfg, self.pc, self.exp.dtype_bytes(), run_name=self.exp.name)
@@ -222,17 +219,17 @@ class ScaleSimRunner:
         out = self.exp.output_dir("scalesim_results")
         path = os.path.join(out, f"{tag}.csv")
         with open(path, "w") as f:
-            f.write("op,layer,kind,M,K,N,count,compute_cycles,offchip_read_bytes,offchip_write_bytes\n")
+            f.write("op,layer,phase,class,gemms,compute_cycles,offchip_read_bytes,offchip_write_bytes\n")
             for op in window.ops:
                 rd = sum(o.bytes for o in op.operands if o.rw == "r")
                 wr = sum(o.bytes for o in op.operands if o.rw == "w")
-                f.write(f"{op.name},{op.layer},{op.kind},{op.M},{op.K},{op.N},{op.count},{op.compute_cycles:.0f},{rd:.0f},{wr:.0f}\n")
+                f.write(f"{op.name},{op.layer},{op.phase},{op.op_class},{len(op.gemms)},{op.compute_cycles:.0f},{rd:.0f},{wr:.0f}\n")
         return path
 
 
-def _operand(tensor, rw, nbytes, part=None, full_write=False):
+def _operand(tensor, rw, nbytes, part=None, full_write=False, epoch=None, output=False):
     from .model_graph import Operand
-    return Operand(tensor, rw, int(nbytes), part, full_write)
+    return Operand(tensor, rw, int(nbytes), part, full_write, epoch, output)
 
 
 def validate(exp, shapes=None):

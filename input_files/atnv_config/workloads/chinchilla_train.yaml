@@ -1,0 +1,11 @@
+# Chinchilla 70B training (Table 2): 1,024 chips = TP 2 x DP 512, sequence 2,048, global batch 2,048
+mode: training
+seq_len: 2048
+global_batch: 2048
+parallelism: {tp: 2, dp: 512, pp: 1}
+micro_batch_seqs: null               # sequences per chip and window; null = global_batch / dp (4)
+gemm_split: pathways                 # pathways (all heads per chip, head_dim / TP) | megatron (heads / TP per chip)
+weight_sharding: none                # none: TP shard of the weights stays in the tiered memory | zero3: all-gather before every use
+activation_recompute: true           # true: keep only the layer inputs and recompute the activations of a layer before its backward | false: keep all
+store_attention_scores: true         # true: attention matrices are written off-chip and kept for backward | false: fused attention
+output_write: hidden                 # hidden: write-back of accelerator results costs no time | modeled

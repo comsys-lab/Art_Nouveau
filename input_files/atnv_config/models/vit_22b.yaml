@@ -1,0 +1,10 @@
+# ViT-22B (Dehghani et al.): 48 layers, width 6144, 48 heads of 128, MLP 24576; 224 x 224 images, 14 x 14 patches
+name: vit-22b
+num_layers: 48
+hidden: 6144
+num_heads: 48
+head_dim: 128
+kv_heads: null
+ffn_hidden: 24576
+ffn_type: mlp
+moe: null

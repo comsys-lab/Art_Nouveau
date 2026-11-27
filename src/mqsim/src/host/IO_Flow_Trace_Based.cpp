@@ -37,6 +37,33 @@ IO_Flow_Trace_Based::~IO_Flow_Trace_Based()
 {
 }
 
+IO_Flow_Trace_Based *IO_Flow_Trace_Based::op_mode_instance = NULL;
+
+//A blocking invalidation (TRIM that belongs to a migration-promotion) has been persisted
+void IO_Flow_Trace_Based::trim_done(uint64_t token)
+{
+	IO_Flow_Trace_Based *f = op_mode_instance;
+	if (f == NULL || !f->op_mode || (unsigned int)(token >> 32) != f->replay_counter)
+	{
+		return;
+	}
+	long long need = (long long)(token & 0xffffffffULL);
+	auto it = f->outstanding_by_need.find(need);
+	if (it != f->outstanding_by_need.end() && it->second > 0)
+	{
+		it->second--;
+		if (it->second == 0)
+		{
+			f->outstanding_by_need.erase(it);
+			if (f->op_state == Op_State::WAIT_DATA && need == f->cur_op)
+			{
+				f->schedule_compute();
+			}
+		}
+	}
+	f->update_debug_state();
+}
+
 Host_IO_Request *IO_Flow_Trace_Based::Generate_next_request()
 {
 	if (current_trace_line.size() == 0 || STAT_generated_request_count >= total_requests_to_be_generated)
@@ -75,6 +102,18 @@ Host_IO_Request *IO_Flow_Trace_Based::Generate_next_request()
 		request->Atnv_flags = (uint32_t)std::strtoul(current_trace_line[ASCIITraceFlagsColumn].c_str(), &pEnd, 0);
 	}
 	request->Replay_id = replay_counter;
+	if (op_mode)
+	{
+		request->Need_op = -1;
+		if (current_trace_line.size() > ASCIITraceNeedColumn)
+		{
+			request->Need_op = std::strtoll(current_trace_line[ASCIITraceNeedColumn].c_str(), &pEnd, 10);
+		}
+		if (request->Need_op >= 0)
+		{
+			outstanding_by_need[request->Need_op]++;
+		}
+	}
 	if (replay_stats.size() <= replay_counter)
 	{
 		replay_stats.resize(replay_counter + 1);
@@ -124,7 +163,27 @@ void IO_Flow_Trace_Based::handle_management_line()
 	LPA_type end_lpa = (lba + (size > 0 ? size : 1) - 1) / spp;
 	if (current_trace_line[ASCIITraceTypeColumn].compare(ASCIITraceTrimCode) == 0)
 	{
-		SSD_Components::Atnv_Ext::Handle_trim(flow_id, start_lpa, end_lpa - start_lpa + 1, (flags & SSD_Components::ATNV_FLAG_TRIM_DEFERRED) != 0 || SSD_Components::Atnv_Ext::Free_ftl(flags));
+		long long need = -1;
+		if (op_mode && current_trace_line.size() > ASCIITraceNeedColumn)
+		{
+			need = std::strtoll(current_trace_line[ASCIITraceNeedColumn].c_str(), &pEnd, 10);
+		}
+		bool deferred = (flags & SSD_Components::ATNV_FLAG_TRIM_DEFERRED) != 0 || SSD_Components::Atnv_Ext::Free_ftl(flags);
+		if (need >= 0)
+		{
+			op_mode_instance = this;
+			SSD_Components::Atnv_Ext::Trim_done_handler = trim_done;
+			unsigned int pending = SSD_Components::Atnv_Ext::Handle_trim(flow_id, start_lpa, end_lpa - start_lpa + 1, deferred, true,
+																			 (((uint64_t)replay_counter) << 32) | (uint64_t)need);
+			if (pending > 0)
+			{
+				outstanding_by_need[need] += pending;
+			}
+		}
+		else
+		{
+			SSD_Components::Atnv_Ext::Handle_trim(flow_id, start_lpa, end_lpa - start_lpa + 1, deferred);
+		}
 	}
 	else
 	{
@@ -170,8 +229,57 @@ void IO_Flow_Trace_Based::NVMe_consume_io_request(Completion_Queue_Entry *io_req
 				rs.Last_write_completion = now;
 		}
 	}
+	long long done_need = -1;
+	unsigned int done_replay = 0;
+	bool done_is_write = false;
+	LHA_type done_lba = 0;
+	if (req_itr != nvme_software_request_queue.end() && req_itr->second != NULL)
+	{
+		done_need = req_itr->second->Need_op;
+		done_replay = req_itr->second->Replay_id;
+		done_is_write = req_itr->second->Type == Host_IO_Request_Type::WRITE;
+		done_lba = req_itr->second->Start_LBA;
+	}
 	IO_Flow_Base::NVMe_consume_io_request(io_request);
 	IO_Flow_Base::NVMe_update_and_submit_completion_queue_tail();
+	if (op_mode && done_is_write)
+	{
+		auto wr = outstanding_write_lba.find(done_lba);
+		if (wr != outstanding_write_lba.end() && --(wr->second) == 0)
+		{
+			outstanding_write_lba.erase(wr);
+			auto waiting = reads_waiting_for_write.find(done_lba);
+			if (waiting != reads_waiting_for_write.end())
+			{
+				std::list<Host_IO_Request *> reads = waiting->second;
+				reads_waiting_for_write.erase(waiting);
+				for (auto r : reads)
+				{
+					Submit_io_request(r);
+				}
+			}
+		}
+	}
+	if (op_mode && done_need >= 0 && done_replay == replay_counter)
+	{
+		auto it = outstanding_by_need.find(done_need);
+		if (it != outstanding_by_need.end() && it->second > 0)
+		{
+			it->second--;
+			if (it->second == 0)
+			{
+				outstanding_by_need.erase(it);
+				if (op_state == Op_State::WAIT_DATA && done_need == cur_op)
+				{
+					schedule_compute();
+				}
+			}
+		}
+	}
+	if (op_mode)
+	{
+		update_debug_state();
+	}
 	if (waiting_replay_barrier && replay_counter < replay_stats.size())
 	{
 		SSD_Components::Atnv_Replay_Stat &cur = replay_stats[replay_counter];
@@ -215,10 +323,14 @@ void IO_Flow_Trace_Based::Start_simulation()
 		{
 			break;
 		}
+		if (total_requests_in_file == 0 && current_trace_line[ASCIITraceTypeColumn].compare(ASCIITraceOpCode) == 0)
+		{
+			op_mode = true;//operator-synchronized replay: arrival times are offsets from the operator start
+		}
 		total_requests_in_file++;
 		sim_time_type prev_time = last_request_arrival_time;
 		last_request_arrival_time = std::strtoll(current_trace_line[ASCIITraceTimeColumn].c_str(), &pEnd, 10);
-		if (last_request_arrival_time < prev_time)
+		if (!op_mode && last_request_arrival_time < prev_time)
 		{
 			PRINT_ERROR("Unexpected request arrival time: " << last_request_arrival_time << "\nMQSim expects request arrival times to be monotonically increasing in the input trace!")
 		}
@@ -249,8 +361,211 @@ void IO_Flow_Trace_Based::Validate_simulation_config()
 {
 }
 
+bool IO_Flow_Trace_Based::read_next_line()
+{
+	std::string trace_line;
+	current_trace_line.clear();
+	if (!std::getline(trace_file, trace_line))
+	{
+		return false;
+	}
+	Utils::Helper_Functions::Remove_cr(trace_line);
+	Utils::Helper_Functions::Tokenize(trace_line, ASCIILineDelimiter, current_trace_line);
+	trim_trace_tokens(current_trace_line);
+	return ASCII_LINE_SIZE_OK(current_trace_line.size());
+}
+
+bool IO_Flow_Trace_Based::is_op_line()
+{
+	return current_trace_line.size() > ASCIITraceTypeColumn && current_trace_line[ASCIITraceTypeColumn].compare(ASCIITraceOpCode) == 0;
+}
+
+void IO_Flow_Trace_Based::begin_op(long long op, sim_time_type fetch, sim_time_type compute)
+{
+	cur_op = op;
+	op_start = Simulator->Time();
+	op_fetch = fetch;
+	op_compute = compute;
+	op_stall = 0;
+	op_state = Op_State::ISSUING;
+	if (replay_stats.size() <= replay_counter)
+	{
+		replay_stats.resize(replay_counter + 1);
+	}
+	SSD_Components::Atnv_Replay_Stat &rs = replay_stats[replay_counter];
+	if (rs.Window_start == INVALID_TIME)
+	{
+		rs.Window_start = op_start;
+	}
+}
+
+void IO_Flow_Trace_Based::schedule_compute()
+{
+	//All data needed by the current operator has arrived: the compute phase starts after the fetch phase
+	sim_time_type now = Simulator->Time();
+	sim_time_type ready = op_start + op_fetch;
+	op_stall = now > ready ? now - ready : 0;
+	if (now > ready)
+	{
+		ready = now;
+	}
+	op_state = Op_State::WAIT_COMPUTE;
+	Simulator->Register_sim_event(ready + op_compute, this);
+}
+
+void IO_Flow_Trace_Based::update_debug_state()
+{
+	auto it = outstanding_by_need.find(cur_op);
+	SSD_Components::Atnv_Ext::DBG_replay = replay_counter;
+	SSD_Components::Atnv_Ext::DBG_cur_op = cur_op;
+	SSD_Components::Atnv_Ext::DBG_state = (long long)op_state;
+	SSD_Components::Atnv_Ext::DBG_outstanding = it == outstanding_by_need.end() ? 0 : (long long)it->second;
+	SSD_Components::Atnv_Ext::DBG_host_waiting = (long long)waiting_requests.size();
+	SSD_Components::Atnv_Ext::DBG_inflight = (long long)nvme_software_request_queue.size();
+	if (getenv("ATNV_DEBUG") != NULL)
+	{
+		SSD_Components::Atnv_Ext::DBG_text.clear();
+		int n = 0;
+		for (auto &e : nvme_software_request_queue)
+		{
+			if (e.second != NULL && n++ < 40)
+			{
+				SSD_Components::Atnv_Ext::DBG_text += (e.second->Type == Host_IO_Request_Type::READ ? "R" : "W") + std::to_string(e.second->Start_LBA / SSD_Components::Atnv_Ext::Sectors_per_page())
+					+ "@" + std::to_string(e.second->Need_op) + " ";
+			}
+		}
+	}
+}
+
+void IO_Flow_Trace_Based::all_lines_issued()
+{
+	op_state = Op_State::WAIT_DATA;
+	update_debug_state();
+	auto it = outstanding_by_need.find(cur_op);
+	if (it == outstanding_by_need.end() || it->second == 0)
+	{
+		schedule_compute();
+	}
+}
+
+void IO_Flow_Trace_Based::end_replay_op_mode()
+{
+	SSD_Components::Atnv_Replay_Stat &rs = replay_stats[replay_counter];
+	rs.Window_end = Simulator->Time();
+	cur_op = -1;
+	pending_eof = false;
+	pending_marker = false;
+	op_state = Op_State::ISSUING;
+	if (STAT_generated_request_count < total_requests_to_be_generated)
+	{
+		if (rs.Completed_requests < rs.Read_requests + rs.Write_requests)
+		{
+			waiting_replay_barrier = true;
+			return;
+		}
+		start_next_replay();
+	}
+}
+
+void IO_Flow_Trace_Based::op_mode_step()
+{
+	char *pEnd;
+	if (op_state == Op_State::WAIT_COMPUTE)
+	{
+		//The current operator has finished
+		SSD_Components::Atnv_Replay_Stat &rs = replay_stats[replay_counter];
+		rs.Op_start.push_back(op_start);
+		rs.Op_stall.push_back(op_stall);
+		rs.Op_end.push_back(Simulator->Time());
+		if (pending_eof)
+		{
+			end_replay_op_mode();
+			return;
+		}
+		begin_op(pending_op, pending_fetch, pending_compute);
+		pending_marker = false;
+		if (!read_next_line())
+		{
+			pending_eof = true;
+			all_lines_issued();
+			return;
+		}
+	}
+	else if (op_state == Op_State::WAIT_DATA)
+	{
+		return;
+	}
+	while (true)
+	{
+		if (is_op_line())
+		{
+			long long op = std::strtoll(current_trace_line[ASCIITraceAddressColumn].c_str(), &pEnd, 10);
+			sim_time_type fetch = std::strtoull(current_trace_line[ASCIITraceSizeColumn].c_str(), &pEnd, 10);
+			sim_time_type compute = current_trace_line.size() > ASCIITraceFlagsColumn ? std::strtoull(current_trace_line[ASCIITraceFlagsColumn].c_str(), &pEnd, 10) : 0;
+			STAT_generated_request_count++;
+			if (cur_op < 0)
+			{
+				begin_op(op, fetch, compute);
+			}
+			else
+			{
+				pending_marker = true;
+				pending_op = op;
+				pending_fetch = fetch;
+				pending_compute = compute;
+				all_lines_issued();
+				return;
+			}
+		}
+		else
+		{
+			sim_time_type t = op_start + std::strtoull(current_trace_line[ASCIITraceTimeColumn].c_str(), &pEnd, 10);
+			if (t > Simulator->Time())
+			{
+				Simulator->Register_sim_event(t, this);//issue this line later (offset from the operator start)
+				return;
+			}
+			if (is_management_line())
+			{
+				handle_management_line();
+			}
+			else
+			{
+				Host_IO_Request *request = Generate_next_request();
+				if (request != NULL)
+				{
+					if (request->Type == Host_IO_Request_Type::WRITE)
+					{
+						outstanding_write_lba[request->Start_LBA]++;
+						Submit_io_request(request);
+					}
+					else if (outstanding_write_lba.find(request->Start_LBA) != outstanding_write_lba.end())
+					{
+						reads_waiting_for_write[request->Start_LBA].push_back(request);
+					}
+					else
+					{
+						Submit_io_request(request);
+					}
+				}
+			}
+		}
+		if (!read_next_line())
+		{
+			pending_eof = true;
+			all_lines_issued();
+			return;
+		}
+	}
+}
+
 void IO_Flow_Trace_Based::Execute_simulator_event(MQSimEngine::Sim_Event *)
 {
+	if (op_mode)
+	{
+		op_mode_step();
+		return;
+	}
 	if (is_management_line())
 	{
 		if (current_trace_line.size() > 0 && STAT_generated_request_count < total_requests_to_be_generated)
@@ -306,6 +621,18 @@ void IO_Flow_Trace_Based::start_next_replay()
 		replay_stats.resize(replay_counter + 1);
 	}
 	time_offset = Simulator->Time();
+	if (op_mode)
+	{
+		cur_op = -1;
+		pending_eof = false;
+		pending_marker = false;
+		op_state = Op_State::ISSUING;
+		outstanding_by_need.clear();
+		read_next_line();
+		PRINT_MESSAGE("* Replay round " << replay_counter << " of " << total_replay_no << " started for " << ID())
+		Simulator->Register_sim_event(Simulator->Time(), this);
+		return;
+	}
 	std::getline(trace_file, trace_line);
 	Utils::Helper_Functions::Remove_cr(trace_line);
 	current_trace_line.clear();
@@ -349,6 +676,7 @@ void IO_Flow_Trace_Based::Get_statistics(Utils::Workload_Statistics &stats, LPA_
 	sim_time_type sum_inter_arrival = 0;
 	uint64_t sum_request_size = 0;
 	std::vector<std::string> line_splitted;
+	bool stat_op_mode = false;
 	while (std::getline(trace_file_temp, trace_line))
 	{
 		Utils::Helper_Functions::Remove_cr(trace_line);
@@ -359,9 +687,18 @@ void IO_Flow_Trace_Based::Get_statistics(Utils::Workload_Statistics &stats, LPA_
 		{
 			break;
 		}
-		if (line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceTrimCode) == 0 || line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceReserveCode) == 0)
+		if (line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceOpCode) == 0)
 		{
-			continue;//management commands do not access data
+			stat_op_mode = true;
+		}
+		if (line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceTrimCode) == 0 || line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceReserveCode) == 0
+			|| line_splitted[ASCIITraceTypeColumn].compare(ASCIITraceOpCode) == 0)
+		{
+			continue;//management commands and operator markers do not access data
+		}
+		if (stat_op_mode)
+		{
+			line_splitted[ASCIITraceTimeColumn] = std::to_string(last_request_arrival_time);//offsets are not arrival times
 		}
 		sim_time_type prev_time = last_request_arrival_time;
 		last_request_arrival_time = std::strtoull(line_splitted[ASCIITraceTimeColumn].c_str(), &pEnd, 10);

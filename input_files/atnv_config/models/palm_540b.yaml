@@ -1,0 +1,11 @@
+# PaLM 540B (Chowdhery et al.): 118 layers, d_model 18432, 48 heads of 384, multi-query attention (one shared
+# K/V projection), SwiGLU FFN with 4 x d_model hidden units
+name: palm-540b
+num_layers: 118
+hidden: 18432
+num_heads: 48
+head_dim: 384
+kv_heads: 1
+ffn_hidden: 73728
+ffn_type: swiglu
+moe: null

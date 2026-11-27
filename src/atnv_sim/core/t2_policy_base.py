@@ -16,7 +16,7 @@ FLAG_MIGRATION = 0x4      # request caused by inter-tier data migration
 class MigrationPolicy:
     name = "base"
 
-    def __init__(self, exp, window, aspace):
+    def __init__(self, exp, window, aspace, accesses=None):
         self.exp = exp
         self.window = window
         self.aspace = aspace
@@ -35,6 +35,10 @@ class MigrationPolicy:
         if t2_valid:
             return "evict"
         return "demote" if truly_reusable else "evict"
+
+    def direct_read_issue_op(self, op_index, op):
+        """Op at whose start a direct Tier 2 read needed by `op` is issued (default: the op itself)."""
+        return op_index
 
     def on_t1_write(self, block):
         """A block resident in Tier 1 is modified: a retained Tier 2 copy becomes stale."""

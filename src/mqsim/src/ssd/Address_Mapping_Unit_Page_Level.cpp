@@ -429,7 +429,11 @@ namespace SSD_Components
 		if (event->Type == 1) {
 			//Atnv: retry a translation page write that was postponed because the plane ran out of free blocks
 			uint64_t key = (uint64_t)(uintptr_t)event->Parameters;
-			Atnv_issue_tp_write((stream_id_type)(key >> 32), (MVPN_type)(key & 0xffffffff));
+			if (!Atnv_issue_tp_write((stream_id_type)(key >> 32), (MVPN_type)(key & 0xffffffff))) {
+				//The translation page got locked by GC while the write was postponed: GC rewrites it, so the
+				//pending persist is complete (otherwise the writes waiting for it would never finish)
+				Atnv_Ext::On_tp_write_done((stream_id_type)(key >> 32), (uint32_t)(key & 0xffffffff));
+			}
 			return;
 		}
 		//Atnv: FTL firmware processing has finished for a batch of transactions
@@ -2023,6 +2027,24 @@ namespace SSD_Components
 		Stats::Total_flash_writes_for_mapping_per_stream[stream_id]++;
 		ftl->TSU->Schedule();
 		return true;
+	}
+
+	std::string Address_Mapping_Unit_Page_Level::Atnv_debug_state()
+	{
+		std::string out;
+		for (unsigned int s = 0; s < no_of_input_streams; s++) {
+			AddressMappingDomain* d = domains[s];
+			out += "locked_lpas=" + std::to_string(d->Locked_LPAs.size()) + " locked_mvpns=" + std::to_string(d->Locked_MVPNs.size())
+				+ " reads_behind_lpa_barrier=" + std::to_string(d->Read_transactions_behind_LPA_barrier.size())
+				+ " writes_behind_lpa_barrier=" + std::to_string(d->Write_transactions_behind_LPA_barrier.size())
+				+ " waiting_unmapped_reads=" + std::to_string(d->Waiting_unmapped_read_transactions.size())
+				+ " waiting_unmapped_writes=" + std::to_string(d->Waiting_unmapped_program_transactions.size())
+				+ " arriving=" + std::to_string(d->ArrivingMappingEntries.size()) + " departing=" + std::to_string(d->DepartingMappingEntries.size());
+			if (d->Locked_LPAs.size() > 0) {
+				out += " first_locked_lpa=" + std::to_string(*d->Locked_LPAs.begin());
+			}
+		}
+		return out;
 	}
 
 	bool Address_Mapping_Unit_Page_Level::Atnv_trim(stream_id_type stream_id, LPA_type lpa)

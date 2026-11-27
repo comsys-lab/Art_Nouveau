@@ -18,6 +18,7 @@ namespace SSD_Components
 	bool Atnv_Ext::Ideal_FTL_For_Migration = false;
 	bool Atnv_Ext::Trim_Invalidates_Pages = true;
 	void (*Atnv_Ext::Deferred_write_completion_handler)(const Atnv_Deferred_Write&) = NULL;
+	void (*Atnv_Ext::Trim_done_handler)(uint64_t) = NULL;
 
 	Address_Mapping_Unit_Page_Level* Atnv_Ext::amu = NULL;
 	unsigned int Atnv_Ext::sectors_per_page = 32;
@@ -36,6 +37,8 @@ namespace SSD_Components
 	uint64_t Atnv_Ext::STAT_deferred_writes = 0, Atnv_Ext::STAT_tracked_gc_relocations = 0;
 	uint64_t Atnv_Ext::STAT_sum_ftl_wait_ns = 0, Atnv_Ext::STAT_ftl_jobs = 0;
 	uint64_t Atnv_Ext::STAT_migration_mapping_updates = 0, Atnv_Ext::STAT_onchip_mapping_updates = 0;
+	std::string Atnv_Ext::DBG_text;
+	long long Atnv_Ext::DBG_replay = -1, Atnv_Ext::DBG_cur_op = -1, Atnv_Ext::DBG_state = -1, Atnv_Ext::DBG_outstanding = 0, Atnv_Ext::DBG_host_waiting = 0, Atnv_Ext::DBG_inflight = 0;
 
 	void Atnv_Ext::Reset()
 	{
@@ -160,6 +163,15 @@ namespace SSD_Components
 				w++;
 			}
 		}
+		std::vector<uint64_t> trim_tokens;
+		for (auto w = st.Trim_waiters.begin(); w != st.Trim_waiters.end(); ) {
+			if (w->first <= st.Completed_gen) {
+				trim_tokens.push_back(w->second);
+				st.Trim_waiters.erase(w++);
+			} else {
+				w++;
+			}
+		}
 		if (st.Dirty_again) {
 			st.Dirty_again = false;
 			issue_tp_write(stream_id, mvpn, st);
@@ -167,6 +179,11 @@ namespace SSD_Components
 		if (Deferred_write_completion_handler != NULL) {
 			for (auto& w : released) {
 				Deferred_write_completion_handler(w);
+			}
+		}
+		if (Trim_done_handler != NULL) {
+			for (auto token : trim_tokens) {
+				Trim_done_handler(token);
 			}
 		}
 	}
@@ -260,10 +277,10 @@ namespace SSD_Components
 		}
 	}
 
-	void Atnv_Ext::Handle_trim(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count, bool deferred)
+	unsigned int Atnv_Ext::Handle_trim(stream_id_type stream_id, LPA_type start_lpa, LPA_type page_count, bool deferred, bool blocking, uint64_t token)
 	{
 		if (!Active()) {
-			return;
+			return 0;
 		}
 		STAT_trim_cmds++;
 		std::set<uint32_t> mvpns;
@@ -277,12 +294,21 @@ namespace SSD_Components
 				}
 			}
 		}
+		unsigned int pending = 0;
 		for (auto mvpn : mvpns) {
 			if (FTL_Mode == Atnv_FTL_Mode::CONVENTIONAL && FTL_Update_Latency > 0) {
 				Occupy_ftl_cores(FTL_Update_Latency);
 			}
-			Persist(stream_id, (LPA_type)mvpn * entries_per_tp);
+			uint64_t gen = Persist(stream_id, (LPA_type)mvpn * entries_per_tp);
+			if (blocking && gen > 0 && Mapping_Update_On_Critical_Path && Trim_done_handler != NULL) {
+				TP_State& st = tp_states[key(stream_id, mvpn)];
+				if (st.Completed_gen < gen) {
+					st.Trim_waiters.push_back(std::make_pair(gen, token));
+					pending++;
+				}
+			}
 		}
+		return pending;
 	}
 
 	//------------------------------------------------------------------------------------------
@@ -330,6 +356,22 @@ namespace SSD_Components
 					<< t(s.First_read_arrival) << "," << s.Last_read_completion << "," << t(s.First_write_arrival) << "," << s.Last_write_completion << "\n";
 			}
 			f.close();
+			bool has_ops = false;
+			for (auto& s : *rs.second) { if (s.Op_end.size() > 0) { has_ops = true; break; } }
+			if (has_ops) {
+				std::ofstream fw(rs.first + ".window.csv");
+				fw << "replay,window_start_ns,window_end_ns,ops\n";
+				std::ofstream fo(rs.first + ".optime.csv");
+				fo << "replay,op,start_ns,stall_ns,end_ns\n";
+				for (size_t i = 0; i < rs.second->size(); i++) {
+					Atnv_Replay_Stat& s = (*rs.second)[i];
+					if (s.Op_end.size() == 0) continue;
+					fw << i << "," << s.Window_start << "," << s.Window_end << "," << s.Op_end.size() << "\n";
+					for (size_t k = 0; k < s.Op_end.size(); k++) {
+						fo << i << "," << k << "," << (s.Op_start[k] - s.Window_start) << "," << s.Op_stall[k] << "," << (s.Op_end[k] - s.Window_start) << "\n";
+					}
+				}
+			}
 		}
 		if (replay_stats.size() > 0) {
 			std::ofstream f(replay_stats[0].first + ".ftl.json");
@@ -360,7 +402,9 @@ namespace SSD_Components
 				<< "  \"ftl_jobs\": " << STAT_ftl_jobs << ",\n"
 				<< "  \"sum_ftl_wait_ns\": " << STAT_sum_ftl_wait_ns << ",\n"
 				<< "  \"migration_mapping_updates\": " << STAT_migration_mapping_updates << ",\n"
-				<< "  \"onchip_mapping_updates\": " << STAT_onchip_mapping_updates << "\n"
+				<< "  \"onchip_mapping_updates\": " << STAT_onchip_mapping_updates << ",\n"
+				<< "  \"host_final_state\": {\"replay\": " << DBG_replay << ", \"op\": " << DBG_cur_op << ", \"state\": " << DBG_state
+				<< ", \"outstanding_for_op\": " << DBG_outstanding << ", \"host_queue\": " << DBG_host_waiting << ", \"in_flight\": " << DBG_inflight << ", \"requests\": \"" << DBG_text << "\", \"mapping_unit\": \"" << (amu != NULL ? amu->Atnv_debug_state() : std::string()) << "\"}\n"
 				<< "}\n";
 			f.close();
 		}

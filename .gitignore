@@ -2,18 +2,27 @@
 output_files/**
 !output_files/*/
 !output_files/*/.gitkeep
+output_files/*backup*/
 
-# generated inputs (written by atnv_sim at run time)
+# generated inputs (written by atnv_sim at run time; one topology folder / SCALE-Sim cfg per experiment name)
 input_files/mqsim_trace/*/
 input_files/atnv_trace/*/
-input_files/topologies/gpt3_train*/
-input_files/scalesim_config/gpt3_train*.cfg
+input_files/topologies/*/
+!input_files/topologies/LLM_singlelayer/
+!input_files/topologies/pathways/
+!input_files/topologies/pathways_old/
+input_files/scalesim_config/*.cfg
+!input_files/scalesim_config/small.cfg
+!input_files/scalesim_config/tpuv4*.cfg
+!input_files/scalesim_config/tmtraining_tpuv4_1x4.cfg
 
 # MQSim build artifacts / outputs
 src/mqsim/build/
 src/mqsim/MQSim
 src/mqsim/*_scenario_*.xml
 *.replay.csv
+*.window.csv
+*.optime.csv
 *.ftl.json
 
 # SCALE-Sim example results and packaging
@@ -26,4 +35,10 @@ src/scalesim/*.egg-info/
 __pycache__/
 *.pyc
 *.pdf
+*.pkl
+*.log
+nohup.out
+
+# READMEs: only the top-level README.md is published
 README.md
+!/README.md

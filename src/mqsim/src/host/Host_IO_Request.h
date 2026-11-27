@@ -18,6 +18,7 @@ namespace Host_Components
 		uint16_t Source_flow_id;//Only used in SATA host interface
 		uint32_t Atnv_flags = 0;//Atnv trace flags
 		unsigned int Replay_id = 0;//Replay round of the trace that generated this request
+		long long Need_op = -1;//Atnv: operator (of the same replay) that waits for this request (-1: none)
 	};
 }
 

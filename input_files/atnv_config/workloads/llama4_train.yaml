@@ -1,0 +1,14 @@
+# Llama 4 400B training (Table 2): 2,048 chips = TP 32 x DP 64, sequence 8,192, global batch 2,048
+mode: training
+seq_len: 8192
+global_batch: 2048
+parallelism: {tp: 32, dp: 64, pp: 1}
+# A chip holds 32 sequences of 8,192 tokens per iteration. They are processed as micro-batches of 2 sequences (one
+# per core) with gradient accumulation, which keeps the activations of a layer within a few GB.
+micro_batch_seqs: 2
+gemm_split: pathways                 # pathways (all heads per chip, head_dim / TP) | megatron (heads / TP per chip)
+weight_sharding: none                # none: TP shard of the weights stays in the tiered memory | zero3: all-gather before every use
+activation_recompute: true           # true: keep only the layer inputs and recompute the activations of a layer before its backward | false: keep all
+# Fused attention: the attention matrix of an 8,192-token sequence (134 MB per head) is computed tile by tile on chip
+store_attention_scores: false        # true: attention matrices are written off-chip and kept for backward | false: fused attention
+output_write: hidden                 # hidden: write-back of accelerator results costs no time | modeled

@@ -1,0 +1,10 @@
+# Chinchilla 70B (Hoffmann et al.): 80 layers, d_model 8192, 64 heads of 128, FFN 4 x d_model
+name: chinchilla-70b
+num_layers: 80
+hidden: 8192
+num_heads: 64
+head_dim: 128
+kv_heads: null
+ffn_hidden: 32768
+ffn_type: mlp
+moe: null

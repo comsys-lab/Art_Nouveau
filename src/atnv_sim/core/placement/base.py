@@ -16,9 +16,10 @@ class T2Event:
     kind: str          # read | write | trim
     block: int
     nbytes: float      # bytes transferred (0 for trim)
-    cause: str         # promotion | demotion | direct | release
+    cause: str         # promotion | demotion | direct | invalidate (Tier 2 copy of migrated data) | release (dead data)
     hot: bool
     access_op: int     # op index of the access that caused the event
+    output: bool = False   # direct write of an accelerator result
 
 
 class PlacementPolicy:
@@ -27,6 +28,10 @@ class PlacementPolicy:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def run(self, per_op_accesses, blocks, capacity_bytes, initial_location):
-        """Returns (t1_bytes per op [copy1], list of T2Event, stats dict)."""
+    def run(self, per_op_accesses, blocks, capacity_bytes, initial_location, mig=None, ops=None, prefetch_bytes=0.0,
+            occupancy=None, count_weight=None):
+        """Returns (t1_bytes per op [copy1], list of T2Event, stats dict).
+
+        occupancy: Tier 1 bytes a block occupies (default: its size); count_weight: executions represented by
+        every op, used for the per-block migration count."""
         raise NotImplementedError
